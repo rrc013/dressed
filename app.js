@@ -224,7 +224,7 @@ function profilePill() {
 function filteredItems() {
   const q = S.search.toLowerCase();
   return S.items.filter((i) =>
-    (S.cat === "all" || i.category === S.cat) &&
+    (S.cat === "all" || (S.cat === "review" ? i.needs_review : i.category === S.cat)) &&
     (S.showLaundry || i.status === "clean") &&
     (!q || [i.name, i.subcategory, i.brand, ...(i.colors || [])].join(" ").toLowerCase().includes(q)));
 }
@@ -233,12 +233,15 @@ function renderCloset() {
   const counts = {}; S.items.forEach((i) => counts[i.category] = (counts[i.category] || 0) + 1);
   const list = filteredItems();
   const inLaundry = S.items.filter((i) => i.status === "laundry").length;
+  const toReview = S.items.filter((i) => i.needs_review).length;
   return `
     <header class="top"><h2>Closet</h2>${profilePill()}</header>
     <section class="pad stack-sm">
+      <label class="btn ghost bulk">⇪ Add many photos at once<input type="file" accept="image/*" multiple id="bulk" hidden /></label>
       <input id="search" type="search" placeholder="Search name, color, brand…" value="${esc(S.search)}" />
       <div class="chips scroll">
         <button class="chip ${S.cat === "all" ? "on" : ""}" data-cat="all">All ${S.items.length}</button>
+        ${toReview ? `<button class="chip review ${S.cat === "review" ? "on" : ""}" data-cat="review">To review ${toReview}</button>` : ""}
         ${CATEGORIES.filter(([k]) => counts[k]).map(([k, l]) =>
           `<button class="chip ${S.cat === k ? "on" : ""}" data-cat="${k}">${l} ${counts[k]}</button>`).join("")}
       </div>
@@ -250,7 +253,7 @@ function renderCloset() {
     ${list.length ? `<section class="grid pad">${list.map(card).join("")}</section>` : `
       <div class="empty pad">
         <p>${S.items.length ? "Nothing matches." : "Your closet is empty."}</p>
-        ${S.items.length ? "" : `<p class="muted">Tap ＋ to photograph your first item. Lay it flat or hang it against a plain wall for the best results.</p>`}
+        ${S.items.length ? "" : `<p class="muted">Fastest way: photograph a pile of clothes one item at a time with your camera app, then tap "Add many photos at once" and select them all. Lay items flat or hang them against a plain wall.</p>`}
       </div>`}`;
 }
 
@@ -260,7 +263,7 @@ function card(i) {
   return `
     <button class="item ${i.status !== "clean" ? "dim" : ""}" data-item="${i.id}">
       <div class="ph">${url ? `<img loading="lazy" src="${url}" alt="" />` : `<span>${esc(CAT_LABEL[i.category] || "")}</span>`}
-        ${i.status !== "clean" ? `<em class="badge">${i.status}</em>` : ""}</div>
+        ${i.needs_review ? `<em class="badge rev">review</em>` : i.status !== "clean" ? `<em class="badge">${i.status}</em>` : ""}</div>
       <div class="meta"><span class="name">${esc(i.name)}</span><span class="sw">${sw}</span></div>
     </button>`;
 }
@@ -279,6 +282,7 @@ function bindCloset() {
   };
   app.querySelectorAll("[data-item]").forEach((b) => b.onclick = () => openEditor(S.items.find((i) => i.id === b.dataset.item)));
   document.getElementById("addBtn").onclick = () => openEditor(null);
+  document.getElementById("bulk").onchange = (e) => bulkAdd([...e.target.files]);
 }
 
 // ---------- Add / edit item ----------
@@ -343,13 +347,19 @@ function renderEditor() {
       <div><div class="lbl">Seasons</div>${chipGroup("seasons", SEASONS, d.seasons)}</div>
       <div><div class="lbl">Good for</div>${chipGroup("occasions", OCCASIONS, d.occasions)}</div>
 
-      <div class="row gap">
-        <label class="grow">Brand<input name="brand" value="${esc(d.brand)}" /></label>
-        <label class="grow">Price<input name="price" type="number" step="0.01" inputmode="decimal" value="${esc(d.price)}" /></label>
-      </div>
-      <label>Bought<input name="purchased_on" type="date" value="${esc(d.purchased_on)}" /></label>
       <label>Status<select name="status">${["clean", "laundry", "stored"].map((s) => `<option ${d.status === s ? "selected" : ""}>${s}</option>`).join("")}</select></label>
-      <label>Notes<textarea name="notes" rows="2" placeholder="Fit, tailoring, care…">${esc(d.notes)}</textarea></label>
+      <details class="more" ${d.brand || d.price || d.purchased_on || d.notes ? "open" : ""}>
+        <summary>More details (optional)</summary>
+        <div class="stack">
+          <div class="row gap">
+            <label class="grow">Brand<input name="brand" value="${esc(d.brand)}" /></label>
+            <label class="grow">Price<input name="price" type="number" step="0.01" inputmode="decimal" value="${esc(d.price ?? "")}" /></label>
+          </div>
+          <label>Bought<input name="purchased_on" type="date" value="${esc(d.purchased_on)}" /></label>
+          <label>Notes<textarea name="notes" rows="2" placeholder="Fit, tailoring, care…">${esc(d.notes)}</textarea></label>
+        </div>
+      </details>
+      ${S.editing?.needs_review ? `<button type="button" class="btn primary" id="saveNext">Looks good → next</button>` : ""}
 
       ${S.editing ? `<p class="muted small">Worn ${S.editing.times_worn} time${S.editing.times_worn === 1 ? "" : "s"}${S.editing.last_worn ? ` · last ${S.editing.last_worn}` : ""}</p>
         <button type="button" class="btn danger" id="del">Delete item</button>` : ""}
@@ -365,7 +375,8 @@ function readForm() {
 function bindEditor() {
   const d = S.draft;
   document.getElementById("cancel").onclick = () => { S.view = "closet"; render(); };
-  document.getElementById("save").onclick = saveItem;
+  document.getElementById("save").onclick = () => saveItem(false);
+  const sn = document.getElementById("saveNext"); if (sn) sn.onclick = () => saveItem(true);
   ["cam", "lib"].forEach((id) => document.getElementById(id).onchange = async (e) => {
     const file = e.target.files?.[0]; if (!file) return;
     readForm();
@@ -391,7 +402,7 @@ function bindEditor() {
   const del = document.getElementById("del"); if (del) del.onclick = deleteItem;
 }
 
-async function saveItem() {
+async function saveItem(goNext = false) {
   readForm();
   const d = S.draft;
   if (!d.name.trim()) return toast("Give it a name first");
@@ -415,14 +426,16 @@ async function saveItem() {
       colors: d.colors, pattern: d.pattern, formality: d.formality, warmth: d.warmth,
       seasons: d.seasons, occasions: d.occasions, brand: d.brand || null,
       price: d.price === "" ? null : Number(d.price), purchased_on: d.purchased_on || null,
-      status: d.status, notes: d.notes || null,
+      status: d.status, notes: d.notes || null, needs_review: false,
     };
     const { data, error } = await sb.from("items").upsert(row).select().single();
     if (error) throw error;
     const ix = S.items.findIndex((i) => i.id === id);
     ix >= 0 ? (S.items[ix] = data) : S.items.unshift(data);
-    if (!S.editing) { openEditor(null); toast("Added — ready for the next one"); }
-    else { toast("Saved"); S.view = "closet"; render(); }
+    if (!S.editing) { openEditor(null); toast("Added — ready for the next one"); return; }
+    const next = goNext && S.items.find((i) => i.needs_review);
+    if (next) { openEditor(next); toast("Saved — next one"); return; }
+    toast(goNext ? "All reviewed!" : "Saved"); S.view = "closet"; render();
   } catch (e) { fail(e); btn.disabled = false; btn.textContent = "Save"; }
 }
 
@@ -472,26 +485,77 @@ async function removeBg() {
   } catch (e) { fail(e); btn.disabled = false; btn.textContent = "✂ Remove background"; }
 }
 
+async function aiTags(blob) {
+  const small = await resizeImage(blob, 512);
+  const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(small); });
+  const { data, error } = await sb.functions.invoke("tag-item", { body: { image: b64, mediaType: small.type } });
+  if (error || data?.error) throw new Error(data?.error || error.message);
+  return data;
+}
+
+function applyTags(d, t) {
+  if (t.name) d.name = t.name;
+  if (CAT_LABEL[t.category]) d.category = t.category;
+  if (t.subcategory) d.subcategory = t.subcategory;
+  if (Array.isArray(t.colors)) d.colors = t.colors.map((c) => String(c).toLowerCase()).filter((c) => COLORS[c]);
+  if (PATTERNS.includes(t.pattern)) d.pattern = t.pattern;
+  if (t.formality >= 1 && t.formality <= 5) d.formality = Math.round(t.formality);
+  if (t.warmth >= 1 && t.warmth <= 5) d.warmth = Math.round(t.warmth);
+  if (Array.isArray(t.seasons)) d.seasons = t.seasons.filter((x) => SEASONS.includes(x));
+  if (Array.isArray(t.occasions)) d.occasions = t.occasions.filter((x) => OCCASIONS.includes(x));
+  return d;
+}
+
 async function autoTag() {
   const d = S.draft;
   const btn = document.getElementById("ai"); if (btn) { btn.disabled = true; btn.textContent = "✨ Tagging…"; }
   try {
     const source = d._blob || await (await fetch(d._preview)).blob();
-    const small = await resizeImage(source, 512);
-    const b64 = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(",")[1]); fr.readAsDataURL(small); });
-    const { data, error } = await sb.functions.invoke("tag-item", { body: { image: b64, mediaType: small.type } });
-    if (error || data?.error) throw new Error(data?.error || error.message);
-    readForm();
-    const t = data;
-    if (t.name) d.name = t.name;
-    if (CAT_LABEL[t.category]) d.category = t.category;
-    if (t.subcategory) d.subcategory = t.subcategory;
-    if (Array.isArray(t.colors)) d.colors = t.colors.map((c) => String(c).toLowerCase()).filter((c) => COLORS[c]);
-    if (PATTERNS.includes(t.pattern)) d.pattern = t.pattern;
-    if (t.formality >= 1 && t.formality <= 5) d.formality = Math.round(t.formality);
-    if (t.warmth >= 1 && t.warmth <= 5) d.warmth = Math.round(t.warmth);
-    if (Array.isArray(t.seasons)) d.seasons = t.seasons.filter((s) => SEASONS.includes(s));
-    if (Array.isArray(t.occasions)) d.occasions = t.occasions.filter((o) => OCCASIONS.includes(o));
+    const t = await aiTags(source);
+    readForm(); applyTags(d, t);
     renderEditor(); toast("Tagged — check it over, then Save");
   } catch (e) { fail(e); if (btn) { btn.disabled = false; btn.textContent = "✨ Auto-tag"; } }
+}
+
+// ---------- Bulk add ----------
+async function bulkAdd(files) {
+  if (!files.length) return;
+  const uid = S.session.user.id;
+  const total = files.length; let done = 0, failed = 0;
+  const ov = document.createElement("div"); ov.className = "overlay";
+  const show = () => ov.innerHTML = `<div class="card center-card"><h3>Adding ${Math.min(done + 1, total)} of ${total}…</h3>
+    <div class="bar"><i style="width:${Math.round((done / total) * 100)}%"></i></div>
+    <p class="muted small">${AI_TAGGING_ENABLED ? "Photographing → tagging → saving. Keep the app open." : "Saving photos. You'll tag them after."}</p></div>`;
+  show(); document.body.appendChild(ov);
+
+  const work = async (file) => {
+    try {
+      const blob = await resizeImage(file, 900);
+      const id = crypto.randomUUID();
+      const path = `${uid}/${id}-${Date.now()}.${blob.type.split("/")[1] || "jpg"}`;
+      const [up, tags] = await Promise.all([
+        sb.storage.from("closet").upload(path, blob, { contentType: blob.type }),
+        AI_TAGGING_ENABLED ? aiTags(blob).catch(() => ({})) : Promise.resolve({}),
+      ]);
+      if (up.error) throw up.error;
+      const d = applyTags(blankItem(), tags);
+      const row = {
+        id, profile_id: S.profileId, photo_path: path, needs_review: true,
+        name: d.name || `New ${CAT_LABEL[d.category]?.replace(/s$/, "").toLowerCase() || "item"}`,
+        category: d.category, subcategory: d.subcategory || null, colors: d.colors, pattern: d.pattern,
+        formality: d.formality, warmth: d.warmth, seasons: d.seasons, occasions: d.occasions, status: "clean",
+      };
+      const { data, error } = await sb.from("items").insert(row).select().single();
+      if (error) throw error;
+      S.urls[path] = URL.createObjectURL(blob);
+      S.items.unshift(data);
+    } catch (e) { console.error(e); failed++; }
+    done++; show();
+  };
+  // 3 at a time
+  const queue = [...files];
+  await Promise.all([0, 1, 2].map(async () => { while (queue.length) await work(queue.shift()); }));
+  ov.remove();
+  S.cat = "review"; render();
+  toast(failed ? `Added ${total - failed}, ${failed} failed` : `Added ${total}. Tap each to check, or leave as is.`, 4000);
 }

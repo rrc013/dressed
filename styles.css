@@ -88,3 +88,14 @@ hr { border: 0; border-top: 1px solid var(--card2); width: 100%; }
 .toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(100px + var(--safe-b)); background: #000d; color: #fff;
   padding: 10px 16px; border-radius: 12px; z-index: 50; max-width: 90vw; text-align: center; font-size: .92rem; }
 .hidden { display: none; }
+
+.btn.bulk { display: block; }
+.chip.review { background: #3a2f12; color: #ffd36b; } .chip.review.on { background: #ffd36b; color: #2a1f00; }
+.badge.rev { background: #ffd36b; color: #2a1f00; }
+details.more { background: var(--card); border-radius: var(--radius); padding: 12px 14px; }
+details.more summary { color: var(--muted); font-size: .9rem; cursor: pointer; }
+details.more[open] summary { margin-bottom: 12px; }
+.overlay { position: fixed; inset: 0; background: #000a; display: grid; place-items: center; z-index: 60; padding: 20px; }
+.center-card { width: min(360px, 100%); text-align: center; }
+.bar { height: 8px; background: var(--card2); border-radius: 99px; overflow: hidden; margin: 14px 0 10px; }
+.bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
