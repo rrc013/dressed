@@ -23,22 +23,31 @@ A web app for iPhone and Android: build each household member's closet by photo,
    - Android: Chrome menu → **Add to Home screen**
 7. Create an account, add the first person, and start adding clothes.
 
-## Optional: AI auto-tagging
-Fills in name, category, colors, dressiness, warmth, seasons and occasions from the photo. It uses the Anthropic API, which costs a fraction of a cent per item. Everything works without it.
+## AI auto-tagging (recommended — makes adding clothes fast)
+Fills in name, category, colors, dressiness, warmth, seasons and occasions from each photo. Uses the Anthropic API: well under a cent per item.
 
-1. Get an API key at console.anthropic.com.
-2. Install the Supabase CLI, then from this folder run:
-   ```
-   supabase login
-   supabase link --project-ref YOUR-PROJECT-REF
-   supabase secrets set ANTHROPIC_API_KEY=sk-ant-...
-   supabase functions deploy tag-item
-   ```
-3. In `config.js`, set `AI_TAGGING_ENABLED = true` and re-upload that file.
+1. **API key:** console.anthropic.com → Billing (add a few dollars of credit) → API Keys → Create key. Copy it.
+2. **Secret:** in Supabase → Edge Functions → Secrets → add `ANTHROPIC_API_KEY` with your key.
+3. **Function:** Edge Functions → Deploy a new function → Via Editor. Name it exactly `tag-item`, replace the sample code with everything in `supabase/functions/tag-item/index.ts`, and Deploy.
+4. **Turn it on:** in GitHub, edit `config.js` → `AI_TAGGING_ENABLED = true` → commit.
+
+## Fastest way to build a closet
+1. Use your phone's normal camera app to photograph items one at a time (flat on the bed or hung on a door).
+2. In Dressed, tap **Add many photos at once** and select them all.
+3. Each photo is tagged and saved automatically and lands in **To review**.
+4. Tap the first one, fix anything wrong, tap **Looks good → next**. Or skip reviewing entirely — items work as they are.
 
 ## Photo tips
 Lay items flat, or hang them against a plain wall, in good light. One item per photo.
 
+## Today tab — outfit picks (Phase 2)
+- Pick an occasion (Casual, Work, Church, Date night, Formal, Outdoor, Workout) and get a full outfit from clean clothes.
+- Weather: allow location once and it uses today's forecast (free, Open-Meteo). Or tap Hot / Warm / Mild / Cool / Cold.
+- **Swipe** the outfit or tap **Another** for a different option (counts as "not today" — no lasting penalty).
+- **Love it** = more like this. **Never** = don't pair these pieces again.
+- About 1 in 5 picks is a **✨ Something new** wildcard using combinations you haven't tried.
+- **Wearing this today** logs it, updates wear counts, and sends tops/dresses/activewear to laundry.
+- Workout outfits use items in the Active category (or tops/bottoms tagged "workout").
+
 ## Coming next
-- **Phase 2:** daily outfit picks by occasion and weather, swipe for another, love / not today / never feedback, wildcard picks, wear logging
 - **Phase 3:** calendar awareness, closet insights (cost per wear, unworn items, gaps), packing lists

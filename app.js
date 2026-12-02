@@ -70,7 +70,10 @@ function setProfile(id, rerender = true) {
 async function loadItems() {
   const { data, error } = await sb.from("items").select("*").eq("profile_id", S.profileId).order("created_at", { ascending: false });
   if (error) return fail(error);
-  S.items = data;
+  S.items = data; S.rec = null; S.shown = [];
+  const { data: fb } = await sb.from("outfit_feedback").select("item_ids,verdict,context,created_at")
+    .eq("profile_id", S.profileId).order("created_at", { ascending: false }).limit(1000);
+  S.feedback = fb || [];
   const need = data.map((i) => i.photo_path).filter((p) => p && !S.urls[p]);
   if (need.length) {
     const { data: signed } = await sb.storage.from("closet").createSignedUrls(need, 60 * 60 * 12);
@@ -194,25 +197,294 @@ function render() {
   app.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => { S.view = b.dataset.view; render(); });
   if (S.view === "closet") bindCloset();
   if (S.view === "profiles") bindProfiles();
+  if (S.view === "today") bindToday();
 }
 
-// ---------- Today (Phase 2 placeholder) ----------
+// ---------- Today: outfit picks (Phase 2) ----------
+const NEUTRALS = new Set(["black", "white", "gray", "navy", "beige", "cream", "tan", "denim", "brown", "olive", "silver", "gold"]);
+const OCC = {
+  casual:  { label: "Casual",     f: [1, 3], t: 2 },
+  work:    { label: "Work",       f: [3, 4], t: 3.5 },
+  church:  { label: "Church",     f: [3, 5], t: 3.5 },
+  date:    { label: "Date night", f: [2, 4], t: 3 },
+  formal:  { label: "Formal",     f: [4, 5], t: 4.5 },
+  outdoor: { label: "Outdoor",    f: [1, 3], t: 1.5 },
+  workout: { label: "Workout",    f: [1, 2], t: 1 },
+};
+const WX_MANUAL = {
+  hot:  { hi: 90, lo: 76, label: "Hot" },  warm: { hi: 80, lo: 66, label: "Warm" },
+  mild: { hi: 70, lo: 56, label: "Mild" }, cool: { hi: 60, lo: 46, label: "Cool" },
+  cold: { hi: 45, lo: 30, label: "Cold" },
+};
+const WX_ICON = (c) => c == null ? "🌡" : c === 0 ? "☀️" : c <= 3 ? "⛅" : c <= 48 ? "🌫" : c <= 67 || (c >= 80 && c <= 82) ? "🌧" : c <= 77 ? "❄️" : "⛈";
+const today = () => new Date().toLocaleDateString("en-CA");
+const daysSince = (d) => (Date.now() - new Date(d + "T12:00:00").getTime()) / 864e5;
+const seasonNow = () => ["winter", "winter", "spring", "spring", "spring", "summer", "summer", "summer", "fall", "fall", "fall", "winter"][new Date().getMonth()];
+const pairKey = (a, b) => [a, b].sort().join("|");
+const outfitKey = (ids) => [...ids].sort().join(",");
+function pairsOf(ids) { const r = []; for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) r.push(pairKey(ids[i], ids[j])); return r; }
+
+Object.assign(S, {
+  view: "today", occ: localStorage.getItem("occ") || "casual", wxMode: localStorage.getItem("wxMode") || "auto",
+  weather: null, wxLoading: false, rec: null, shown: [], feedback: [],
+});
+
+async function getWeather(force = false) {
+  const cached = JSON.parse(localStorage.getItem("wx") || "null");
+  if (!force && cached && Date.now() - cached.at < 3600e3) { S.weather = cached; return; }
+  let loc = JSON.parse(localStorage.getItem("loc") || "null");
+  if (!loc || force) {
+    loc = await new Promise((res) => navigator.geolocation
+      ? navigator.geolocation.getCurrentPosition((p) => res({ lat: p.coords.latitude, lon: p.coords.longitude }), () => res(null), { timeout: 12000, maximumAge: 6 * 3600e3 })
+      : res(null));
+    if (!loc) { S.weather = { error: true }; return; }
+    localStorage.setItem("loc", JSON.stringify(loc));
+  }
+  try {
+    const u = `https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&temperature_unit=fahrenheit&timezone=auto&forecast_days=1`;
+    const j = await (await fetch(u)).json();
+    S.weather = { at: Date.now(), now: Math.round(j.current.temperature_2m), code: j.current.weather_code,
+      hi: Math.round(j.daily.temperature_2m_max[0]), lo: Math.round(j.daily.temperature_2m_min[0]), rain: j.daily.precipitation_probability_max?.[0] ?? 0 };
+    localStorage.setItem("wx", JSON.stringify(S.weather));
+  } catch { S.weather = { error: true }; }
+}
+function wx() {
+  if (S.wxMode !== "auto") return { ...WX_MANUAL[S.wxMode], manual: true };
+  return S.weather && !S.weather.error ? S.weather : { ...WX_MANUAL.mild, fallback: true };
+}
+
+function context() {
+  const w = wx(), occ = OCC[S.occ];
+  const warm = w.hi >= 85 ? 1 : w.hi >= 76 ? 1.6 : w.hi >= 66 ? 2.4 : w.hi >= 56 ? 3.2 : w.hi >= 46 ? 4 : 4.7;
+  const never = new Set(), pairLove = {}, itemPref = {}, skipped = new Set();
+  for (const f of S.feedback) {
+    const ids = f.item_ids || [];
+    if (f.verdict === "love") {
+      pairsOf(ids).forEach((k) => pairLove[k] = (pairLove[k] || 0) + 1);
+      ids.forEach((id) => itemPref[id] = (itemPref[id] || 0) + 0.3);
+    } else if (f.verdict === "never") {
+      never.add(outfitKey(ids));
+      const main = f.context?.main || ids.slice(0, 2);
+      if (main.length === 2) never.add(pairKey(main[0], main[1]));
+      ids.forEach((id) => itemPref[id] = (itemPref[id] || 0) - 0.3);
+    } else if (f.verdict === "not_today" && (f.created_at || "").slice(0, 10) === new Date().toISOString().slice(0, 10)) {
+      skipped.add(outfitKey(ids));
+    } else if (f.verdict === "worn") {
+      pairsOf(ids).forEach((k) => pairLove[k] = (pairLove[k] || 0) + 0.3);
+    }
+  }
+  return { w, occ, occKey: S.occ, warm, season: seasonNow(), needOuter: w.hi < 62, maybeOuter: w.hi >= 62 && w.lo < 55,
+           never, pairLove, itemPref, skipped };
+}
+
+function slotOf(i, ctx) {
+  if (ctx.occKey === "workout") {
+    const tagged = (i.occasions || []).includes("workout");
+    if (i.category === "activewear") return /short|legging|pant|jogger|tight|bottom|skirt|capri/i.test(i.subcategory || i.name) ? "bottom" : "top";
+    if (i.category === "shoes") return i.formality <= 2 ? "shoes" : null;
+    if ((i.category === "top" || i.category === "bottom") && tagged) return i.category;
+    if (i.category === "outerwear" && i.formality <= 2) return "outer";
+    return null;
+  }
+  return { top: "top", bottom: "bottom", dress: "dress", outerwear: "outer", shoes: "shoes", accessory: "acc" }[i.category] || null;
+}
+
+function itemScore(i, ctx) {
+  const [fmin, fmax] = ctx.occ.f, loose = i.category === "shoes" || i.category === "accessory" ? 1 : 0.5;
+  if (ctx.occKey !== "workout" && (i.formality < fmin - loose || i.formality > fmax + loose)) return null;
+  if (["top", "bottom", "dress", "activewear"].includes(i.category)) {
+    const diff = i.warmth - ctx.warm;              // + too warm, − too light
+    if (diff > 2 || diff < -(i.category === "top" ? 3.2 : 2.5)) return null;
+  }
+  let s = -Math.abs(i.formality - ctx.occ.t);
+  if ((i.occasions || []).includes(ctx.occKey)) s += 1.5;
+  if (i.category !== "outerwear" && i.category !== "accessory") s -= Math.abs(i.warmth - ctx.warm) * (i.category === "shoes" ? 0.5 : 1.2);
+  if (i.category === "outerwear" && ctx.needOuter) s -= Math.abs(i.warmth - Math.max(3, ctx.warm)) * 0.8;
+  if (!(i.seasons || []).includes(ctx.season)) s -= 0.6;
+  if (i.last_worn) { const d = daysSince(i.last_worn); if (d < 2) s -= 3; else if (d < 5) s -= 1.2; }
+  return s + (ctx.itemPref[i.id] || 0);
+}
+
+function pickWeighted(arr) {
+  const ws = arr.map((x) => Math.exp(x.sc)); let r = Math.random() * ws.reduce((a, b) => a + b, 0);
+  for (let k = 0; k < arr.length; k++) { r -= ws[k]; if (r <= 0) return arr[k]; } return arr[arr.length - 1];
+}
+
+function comboScore(parts, ctx) {
+  const its = parts.map((p) => p.i), ids = its.map((i) => i.id);
+  if (ctx.never.has(outfitKey(ids)) || ctx.skipped.has(outfitKey(ids))) return -Infinity;
+  const main = its.filter((i) => ["top", "bottom", "dress"].includes(slotOf(i, ctx)));
+  if (main.length === 2 && ctx.never.has(pairKey(main[0].id, main[1].id))) return -Infinity;
+  let s = parts.reduce((a, p) => a + p.sc, 0) / parts.length * 2;
+  const wearable = its.filter((i) => i.category !== "accessory");
+  const fs = wearable.map((i) => i.formality); s -= (Math.max(...fs) - Math.min(...fs)) * 1.1;
+  const loud = new Set(wearable.map((i) => i.colors?.[0]).filter((c) => c && !NEUTRALS.has(c)));
+  if (loud.size >= 2) s -= (loud.size - 1) * 1.6;
+  if (main.length === 2 && main[0].colors?.[0] && main[0].colors[0] === main[1].colors?.[0] && !["black", "white", "denim"].includes(main[0].colors[0])) s -= 0.8;
+  const pats = wearable.filter((i) => i.pattern && i.pattern !== "solid").length;
+  if (pats >= 2) s -= 2 * (pats - 1);
+  pairsOf(ids).forEach((k) => s += Math.min(ctx.pairLove[k] || 0, 3) * 0.7);
+  return s;
+}
+
+function recommend() {
+  const ctx = context();
+  const P = { top: [], bottom: [], dress: [], outer: [], shoes: [], acc: [] };
+  for (const i of S.items) {
+    if (i.status !== "clean") continue;
+    const slot = slotOf(i, ctx); if (!slot) continue;
+    const sc = itemScore(i, ctx); if (sc === null) continue;
+    P[slot].push({ i, sc });
+  }
+  const canSep = P.top.length && P.bottom.length, canDress = P.dress.length;
+  if (!canSep && !canDress) {
+    const need = ctx.occKey === "workout" ? "activewear (a workout top and bottom)" :
+      !P.top.length && !P.bottom.length ? "tops and bottoms" : !P.top.length ? "tops" : "bottoms";
+    return { missing: `Not enough clean ${need} that suit ${ctx.occ.label.toLowerCase()} yet. Add more, or mark laundry done.` };
+  }
+  const seen = new Map();
+  for (let n = 0; n < 300; n++) {
+    const dress = canDress && (!canSep || Math.random() < P.dress.length / (P.dress.length + Math.min(P.top.length, P.bottom.length) + 1));
+    const parts = dress ? [pickWeighted(P.dress)] : [pickWeighted(P.top), pickWeighted(P.bottom)];
+    if (P.shoes.length) parts.push(pickWeighted(P.shoes));
+    if (P.outer.length && (ctx.needOuter || (ctx.maybeOuter && Math.random() < 0.6))) parts.push(pickWeighted(P.outer));
+    if (P.acc.length && Math.random() < 0.25) parts.push(pickWeighted(P.acc));
+    const key = outfitKey(parts.map((p) => p.i.id));
+    if (seen.has(key)) continue;
+    const sc = comboScore(parts, ctx);
+    if (sc > -Infinity) seen.set(key, { parts, sc, key });
+  }
+  let list = [...seen.values()].sort((a, b) => b.sc - a.sc);
+  const fresh = list.filter((c) => !S.shown.includes(c.key));
+  if (fresh.length) list = fresh; else S.shown = [];
+  if (!list.length) return { missing: "You've skipped every combination for today. Try another occasion or add more clothes." };
+
+  let choice, wildcard = false;
+  const best = list[0].sc;
+  const wild = list.slice(3).filter((c) => c.sc > best - 4 &&
+    pairsOf(c.parts.map((p) => p.i.id)).every((k) => !ctx.pairLove[k]) &&
+    c.parts.some((p) => p.i.times_worn <= 1));
+  if (wild.length && Math.random() < 0.2) { choice = wild[Math.floor(Math.random() * Math.min(wild.length, 8))]; wildcard = true; }
+  else { const top = list.slice(0, 5); choice = top[Math.floor(Math.random() * top.length)]; }
+  S.shown.push(choice.key); if (S.shown.length > 25) S.shown.shift();
+
+  const order = { outer: 0, top: 1, dress: 1, bottom: 2, shoes: 3, acc: 4 };
+  const items = choice.parts.map((p) => p.i).sort((a, b) => order[slotOf(a, ctx)] - order[slotOf(b, ctx)]);
+  const main = items.filter((i) => ["top", "bottom", "dress"].includes(slotOf(i, ctx))).map((i) => i.id);
+  const hasOuter = items.some((i) => slotOf(i, ctx) === "outer");
+  const why = [ctx.occ.label, ctx.w.fallback ? "weather unknown" : `high of ${ctx.w.hi}°`];
+  if (hasOuter && ctx.maybeOuter) why.push(`layer for the ${ctx.w.lo}° morning`);
+  if (!ctx.w.manual && !ctx.w.fallback && ctx.w.rain >= 50) why.push("rain likely");
+  return { items, main, wildcard, key: choice.key, why: why.join(" · ") };
+}
+
 function renderToday() {
-  const clean = S.items.filter((i) => i.status === "clean").length;
-  const p = profile();
+  if (!S.rec) S.rec = recommend();
+  const r = S.rec, w = S.weather;
+  const wxLine = S.wxMode !== "auto" ? `Set to <b>${WX_MANUAL[S.wxMode].label}</b>`
+    : S.wxLoading ? "Getting the forecast…"
+    : w && !w.error ? `${WX_ICON(w.code)} <b>${w.now}°</b> now · H ${w.hi}° / L ${w.lo}° · ${w.rain}% rain`
+    : `Weather unavailable. <button class="link" id="locRetry">Use my location</button> or pick below.`;
+  const outfit = r.missing ? `<div class="card empty-card"><p>${esc(r.missing)}</p></div>` : `
+    <div class="card outfit" id="outfitCard">
+      ${r.wildcard ? `<span class="wild">✨ Something new</span>` : ""}
+      <div class="ogrid n${Math.min(r.items.length, 4)}">
+        ${r.items.map((i) => { const u = i.photo_path && S.urls[i.photo_path]; return `
+          <div class="opiece"><div class="ph">${u ? `<img src="${u}" alt="" />` : `<span>${esc(CAT_LABEL[i.category])}</span>`}</div>
+          <span>${esc(i.name)}</span></div>`; }).join("")}
+      </div>
+      <p class="muted small why">${esc(r.why)}</p>
+    </div>
+    <div class="actions">
+      <button class="act" id="never"><span>✕</span>Never</button>
+      <button class="act" id="another"><span>↻</span>Another</button>
+      <button class="act" id="love"><span>❤</span>Love it</button>
+    </div>
+    <button class="btn primary" id="wear">✓ Wearing this today</button>
+    <p class="muted small center-text">Swipe the outfit for another option</p>`;
   return `
     <header class="top"><h2>Today</h2>${profilePill()}</header>
     <section class="pad stack">
-      <div class="card">
-        <h3>Outfit picks are coming in Phase 2</h3>
-        <p class="muted">For now, build ${esc(p?.name || "your")}'s closet. Aim for at least 10 tops, 5 bottoms and 3 pairs of shoes so there's enough to mix and match.</p>
+      <div class="card wx">
+        <div class="small">${wxLine}</div>
+        <div class="chips scroll">${[["auto", "Auto"], ...Object.entries(WX_MANUAL).map(([k, v]) => [k, v.label])].map(([k, l]) =>
+          `<button class="chip ${S.wxMode === k ? "on" : ""}" data-wx="${k}">${l}</button>`).join("")}</div>
       </div>
-      <div class="stats">
-        <div class="card stat"><b>${S.items.length}</b><span>items</span></div>
-        <div class="card stat"><b>${clean}</b><span>clean</span></div>
-        <div class="card stat"><b>${S.items.length - clean}</b><span>laundry / stored</span></div>
-      </div>
+      <div class="chips scroll">${Object.entries(OCC).map(([k, o]) =>
+        `<button class="chip ${S.occ === k ? "on" : ""}" data-occ="${k}">${o.label}</button>`).join("")}</div>
+      ${outfit}
     </section>`;
+}
+
+async function sendFeedback(verdict, extra = {}) {
+  const r = S.rec; if (!r?.items) return;
+  const row = { profile_id: S.profileId, item_ids: r.items.map((i) => i.id), verdict,
+    context: { occasion: S.occ, hi: wx().hi, wildcard: r.wildcard, main: r.main, ...extra } };
+  S.feedback.unshift({ ...row, created_at: new Date().toISOString() });
+  const { error } = await sb.from("outfit_feedback").insert(row);
+  if (error) fail(error);
+}
+
+function nextOutfit(verdict = "not_today") {
+  if (verdict) sendFeedback(verdict);
+  const card = document.getElementById("outfitCard");
+  const go = () => { S.rec = recommend(); render(); };
+  if (card) { card.classList.add("swipe-out"); setTimeout(go, 180); } else go();
+}
+
+async function wearOutfit() {
+  const r = S.rec; if (!r?.items) return;
+  const btn = document.getElementById("wear"); btn.disabled = true;
+  try {
+    const d = today(), ids = r.items.map((i) => i.id);
+    const { error } = await sb.from("wear_log").insert({ profile_id: S.profileId, item_ids: ids, worn_on: d, occasion: S.occ });
+    if (error) throw error;
+    const toLaundry = ["top", "dress", "activewear", "swimwear", "sleepwear"];
+    const sent = [];
+    await Promise.all(r.items.map((i) => {
+      const upd = { times_worn: (i.times_worn || 0) + 1, last_worn: d };
+      if (toLaundry.includes(i.category)) { upd.status = "laundry"; sent.push(i.name); }
+      Object.assign(i, upd);
+      return sb.from("items").update(upd).eq("id", i.id);
+    }));
+    sendFeedback("worn");
+    toast(sent.length ? `Logged. ${sent.join(", ")} → laundry.` : "Logged.", 3500);
+    S.rec = recommend(); render();
+  } catch (e) { fail(e); btn.disabled = false; }
+}
+
+function bindToday() {
+  app.querySelectorAll("[data-occ]").forEach((b) => b.onclick = () => {
+    S.occ = b.dataset.occ; localStorage.setItem("occ", S.occ); S.shown = []; S.rec = null; render();
+  });
+  app.querySelectorAll("[data-wx]").forEach((b) => b.onclick = () => {
+    S.wxMode = b.dataset.wx; localStorage.setItem("wxMode", S.wxMode); S.rec = null; render();
+    if (S.wxMode === "auto" && !S.weather) loadWeather();
+  });
+  const lr = document.getElementById("locRetry"); if (lr) lr.onclick = () => loadWeather(true);
+  const on = (id, f) => { const el = document.getElementById(id); if (el) el.onclick = f; };
+  on("another", () => nextOutfit("not_today"));
+  on("love", () => { sendFeedback("love"); toast("Noted — more like this"); });
+  on("never", () => { if (confirm("Never suggest this combination again?")) { sendFeedback("never"); nextOutfit(null); toast("Got it — won't pair these again"); } });
+  on("wear", wearOutfit);
+  const card = document.getElementById("outfitCard");
+  if (card) {
+    let x0 = null, y0 = null;
+    card.addEventListener("touchstart", (e) => { x0 = e.touches[0].clientX; y0 = e.touches[0].clientY; }, { passive: true });
+    card.addEventListener("touchend", (e) => {
+      if (x0 === null) return;
+      const dx = e.changedTouches[0].clientX - x0, dy = e.changedTouches[0].clientY - y0; x0 = null;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) nextOutfit("not_today");
+    });
+  }
+  if (S.wxMode === "auto" && !S.weather && !S.wxLoading) loadWeather();
+}
+
+async function loadWeather(force = false) {
+  S.wxLoading = true; if (S.view === "today") render();
+  await getWeather(force);
+  S.wxLoading = false; S.rec = null;
+  if (S.view === "today") render();
 }
 
 function profilePill() {
@@ -277,7 +549,7 @@ function bindCloset() {
   if (ld) ld.onclick = async () => {
     const { error } = await sb.from("items").update({ status: "clean" }).eq("profile_id", S.profileId).eq("status", "laundry");
     if (error) return fail(error);
-    S.items.forEach((i) => { if (i.status === "laundry") i.status = "clean"; });
+    S.items.forEach((i) => { if (i.status === "laundry") i.status = "clean"; }); S.rec = null;
     toast("Everything's back in the closet"); render();
   };
   app.querySelectorAll("[data-item]").forEach((b) => b.onclick = () => openEditor(S.items.find((i) => i.id === b.dataset.item)));
@@ -432,6 +704,7 @@ async function saveItem(goNext = false) {
     if (error) throw error;
     const ix = S.items.findIndex((i) => i.id === id);
     ix >= 0 ? (S.items[ix] = data) : S.items.unshift(data);
+    S.rec = null;
     if (!S.editing) { openEditor(null); toast("Added — ready for the next one"); return; }
     const next = goNext && S.items.find((i) => i.needs_review);
     if (next) { openEditor(next); toast("Saved — next one"); return; }
@@ -445,7 +718,7 @@ async function deleteItem() {
   const { error } = await sb.from("items").delete().eq("id", it.id);
   if (error) return fail(error);
   if (it.photo_path) sb.storage.from("closet").remove([it.photo_path]);
-  S.items = S.items.filter((i) => i.id !== it.id);
+  S.items = S.items.filter((i) => i.id !== it.id); S.rec = null;
   S.view = "closet"; render();
 }
 
@@ -556,6 +829,6 @@ async function bulkAdd(files) {
   const queue = [...files];
   await Promise.all([0, 1, 2].map(async () => { while (queue.length) await work(queue.shift()); }));
   ov.remove();
-  S.cat = "review"; render();
+  S.cat = "review"; S.rec = null; render();
   toast(failed ? `Added ${total - failed}, ${failed} failed` : `Added ${total}. Tap each to check, or leave as is.`, 4000);
 }
