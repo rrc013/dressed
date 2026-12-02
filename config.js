@@ -4,4 +4,4 @@ export const SUPABASE_URL = "https://aemknfazmhbdkgwzrwjo.supabase.co";
 export const SUPABASE_ANON_KEY = "sb_publishable_DB2C4QkVNkA5O7f8fXS55Q_OEi5s0Zv";
 
 // Set to true after you deploy the optional tag-item function (see README).
-export const AI_TAGGING_ENABLED = false;
+export const AI_TAGGING_ENABLED = true;
